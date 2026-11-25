@@ -2,6 +2,10 @@
 
 {% block page_styles %}
     <link rel="stylesheet" href="/assets/css/downloads.css?v={{ asset_revision }}-release-polish-1">
+    <link rel="stylesheet" href="/assets/css/artwork.css?v={{ asset_revision }}">
+    {% if can_manage_global %}
+        <link rel="stylesheet" href="/assets/css/external-posters.css?v={{ asset_revision }}">
+    {% endif %}
 {% endblock %}
 
 {% block dashboard_header %}
@@ -86,6 +90,49 @@
                 </div>
             </div>
         </section>
+
+        {% if seerr_configured %}
+        <section class="settings-card" aria-labelledby="seerr-settings-title">
+            <header class="settings-card-head">
+                <span class="settings-card-mark" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" focusable="false"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"></path></svg>
+                </span>
+                <span class="settings-card-copy">
+                    <strong id="seerr-settings-title">Seerr</strong>
+                </span>
+            </header>
+            {% if seerr_management is not null %}
+                <input type="hidden" name="seerr_management_mode" value="{{ seerr_auth_enabled ? 'authenticated' : 'open' }}">
+            {% endif %}
+            <label class="settings-check settings-check-toggle">
+                <input type="checkbox" name="seerr_management_enabled" value="1" aria-describedby="seerr-management-help"
+                    {{ seerr_management ? 'checked' : '' }} {{ seerr_management is null ? 'disabled' : '' }}>
+                <span>{{ seerr_auth_enabled ? 'Allow owners and admins to manage requests' : 'Allow management on this open dashboard' }}</span>
+            </label>
+            <p class="settings-note" id="seerr-management-help">
+                {% if seerr_management is null %}
+                    Seerr settings are unavailable. Reload this page to try again.
+                {% elseif seerr_auth_enabled %}
+                    Turn this off to keep requests view-only for everyone.
+                {% else %}
+                    Anyone with access to this dashboard can manage requests when this is enabled.
+                {% endif %}
+            </p>
+            {% if seerr_management is not null and seerr_file_removal is not null %}
+                <input type="hidden" name="seerr_file_removal_present" value="1">
+            {% endif %}
+            <label class="settings-check settings-check-toggle">
+                <input type="checkbox" name="seerr_file_removal_enabled" value="1" aria-describedby="seerr-file-removal-help"
+                    {{ seerr_file_removal ? 'checked' : '' }} {{ seerr_management is null or seerr_file_removal is null ? 'disabled' : '' }}>
+                <span>Allow library file removal</span>
+            </label>
+            <p class="settings-note" id="seerr-file-removal-help">
+                {% if seerr_auth_enabled %}Owners and admins can remove library files while request management is enabled.
+                {% else %}Anyone who can reach this open dashboard can remove library files while request management is enabled.{% endif %}
+                Removal applies to the whole movie or series edition.
+            </p>
+        </section>
+        {% endif %}
 
         <section class="settings-card">
             <header class="settings-card-head">
@@ -250,6 +297,9 @@
             </form>
         </section>
     {% endif %}
+            {% if can_manage_global %}
+                {% include "settings/_artwork.twig" %}
+            {% endif %}
 
             {% if can_manage_global and movie_recovery_allowed|default(false) %}
                 {% include "settings/_movie_recovery.twig" %}
@@ -392,6 +442,8 @@
     {% include "downloads/_dialogs.twig" %}
     <script src="/assets/js/downloads.js?v={{ asset_revision }}-release-polish-1"></script>
     {% if can_manage_global %}
+        <script src="/assets/js/artwork.js?v={{ asset_revision }}"></script>
+        <script src="/assets/js/external-posters.js?v={{ asset_revision }}"></script>
         {% include "_import_history_dialog.twig" %}
         <script src="/assets/js/settings-dirty.js?v=20260818"></script>
         <script src="/assets/js/history-import.js?v={{ asset_revision }}"></script>

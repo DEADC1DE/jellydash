@@ -43,6 +43,8 @@ final class PlayHistoryRepository implements LibraryHistorySource
     private ?MonitoringExclusions $monitoringExclusions;
     private ThemePlaybackExclusions $themePlaybackExclusions;
     private MovieReplacements $movieReplacements;
+    private PlaybackSessionState $playbackState;
+    private ?string $captureSourceKey = null;
     /** @var \WeakMap<\Dibi\Connection, true>|null */
     private static ?\WeakMap $schemaConnections = null;
 
@@ -63,7 +65,7 @@ final class PlayHistoryRepository implements LibraryHistorySource
     ];
 
     private const LONG_TEXT_COLUMNS = ['user_name', 'series_name', 'item_name', 'library', 'client', 'device'];
-    private const MAX_METADATA_CHARACTERS = 16_383;
+    public const MAX_METADATA_CHARACTERS = 16_383;
 
     /** @param (\Closure(array<string, mixed>): void)|null $beforeImportWrite */
     public function __construct(
@@ -80,6 +82,7 @@ final class PlayHistoryRepository implements LibraryHistorySource
         $this->platform = $database->getPlatform();
         $this->monitoringExclusions = $monitoringExclusions;
         $this->ensureSchema();
+        $this->playbackState = new PlaybackSessionState($database);
         $this->movieReplacements = $movieReplacements ?? new MovieReplacements($database);
         $this->themePlaybackExclusions = $themePlaybackExclusions ?? new ThemePlaybackExclusions(
             $database,
@@ -139,11 +142,128 @@ final class PlayHistoryRepository implements LibraryHistorySource
         ($this->sampleQueue ??= HistorySampleQueue::forDatabase($this->database))->record(
             $valid,
             $now,
-            function (array $pending, \DateTimeImmutable $observedAt) use ($guard): void {
+            function (array $pending, \DateTimeImmutable $observedAt, ?array $capture = null) use ($guard): void {
                 $this->prepareHistoryImport();
-                $guard->runSample(fn () => $this->logActiveStreamsGuarded($pending, $observedAt, 0));
+                $guard->runSample(fn () => $capture === null ? $this->applyLegacySnapshot($pending, $observedAt) : $this->applyCapturedSnapshot($pending, $observedAt, $capture));
             }
         );
+    }
+
+    /** @param \Closure(): array<string, mixed> $prepare @return array<string, mixed> */
+    public function captureSnapshot(string $source, \Closure $prepare): array
+    {
+        $this->captureSourceKey = $source;
+        return ($this->sampleQueue ??= HistorySampleQueue::forDatabase($this->database))->capture(
+            $source,
+            $prepare,
+            fn (string $journal): int => $this->playbackState->captureOrder($source, $journal)
+        );
+    }
+
+    /** @param \Closure(array<int, array<string, mixed>>): array<int, array<string, mixed>> $enrich */
+    public function drainSnapshots(\Closure $enrich): void
+    {
+        $guard = new HistoryWriteGuard($this->database);
+        ($this->sampleQueue ??= HistorySampleQueue::forDatabase($this->database))->drain(function (array $pending, \DateTimeImmutable $at, ?array $capture = null) use ($guard, $enrich): void {
+            $this->prepareHistoryImport();
+            if ($capture === null || $capture['source'] === $this->captureSourceKey) {
+                $pending = $enrich($pending);
+            }
+            $guard->runSample(fn () => $capture === null ? $this->applyLegacySnapshot($pending, $at) : $this->applyCapturedSnapshot($pending, $at, $capture));
+        });
+    }
+
+    /** @param list<array<string, mixed>> $streams */
+    private function applyLegacySnapshot(array $streams, \DateTimeImmutable $at): void
+    {
+        $source = $this->captureSourceKey ?? ThemePlaybackExclusions::serverKey((string) Config::get('JELLYFIN_URL', ''));
+        foreach ($streams as $stream) {
+            $state = $this->playbackState->connection($source, (string) $stream['id']);
+            if ($state !== null) {
+                if ((int) $at->format('Uu') <= (int) $state['observed_at'] || (int) $state['is_open'] !== 1 || $state['item_id'] !== ($stream['itemId'] ?? null)) {
+                    continue;
+                }
+                $stream['id'] = $state['stream_key'];
+            }
+            $this->logActiveStreamsGuarded([$stream], $at, 0);
+        }
+    }
+
+    /** @param list<array<string, mixed>> $streams @param array<string, mixed> $capture */
+    private function applyCapturedSnapshot(array $streams, \DateTimeImmutable $at, array $capture): void
+    {
+        $operation = function () use ($streams, $at, $capture): void {
+            if (($capture['receipt_id'] ?? null) !== null && $this->playbackState->hasReceipt($capture['source'], $capture['receipt_id'])) {
+                return;
+            }
+            $remaining = [];
+            foreach ($streams as $stream) {
+                $remaining[(string) $stream['id']] = $stream;
+            }
+            foreach ($capture['connections'] as $connection) {
+                $id = $connection['id'];
+                $stream = $remaining[$id] ?? null;
+                unset($remaining[$id]);
+                $next = $this->playbackState->next($capture, $connection, $at);
+                if ($next === null) {
+                    continue;
+                }
+                $this->db->query('SAVEPOINT playback_connection');
+                $release = true;
+                try {
+                    if (!$connection['idle']) {
+                        if ($stream === null || $this->exclusions()->excludes($this->nullableString($stream['user'] ?? null))) {
+                            continue;
+                        }
+                        $stream['id'] = ($connection['eligible'] ?? true) ? $next['stream_key'] : $next['pending_stream_key'];
+                        $this->logActiveStream($stream, $at, 0);
+                        if ($this->themePlaybackExclusions->classification((string) $stream['itemId']) === ThemePlaybackClassifier::THEME
+                            || $this->activePlaySelection((string) $stream['id'], (string) $stream['itemId'], 'id')->fetchSingle() === null) {
+                            continue;
+                        }
+                    }
+                } catch (\Throwable $error) {
+                    $rowLocal = $error instanceof \InvalidArgumentException || $error instanceof \JsonException || $error instanceof \Dibi\ConstraintViolationException
+                        || (!$this->platform->isSqlite() && $error instanceof \Dibi\DriverException && in_array((int) $error->getCode(), [1048, 1264, 1366, 1406], true));
+                    if (!$rowLocal) {
+                        $release = false;
+                        throw $error;
+                    }
+                    $this->db->query('ROLLBACK TO SAVEPOINT playback_connection');
+                    Log::logException($error);
+                    continue;
+                } finally {
+                    if ($release) {
+                        $this->db->query('RELEASE SAVEPOINT playback_connection');
+                    }
+                }
+                $this->playbackState->save($next);
+            }
+            foreach ($remaining as $stream) {
+                $tracked = $this->playbackState->connection($capture['source'], (string) $stream['id']);
+                if ($tracked !== null && $tracked['item_id'] === ($stream['itemId'] ?? null)) {
+                    continue;
+                }
+                $this->logActiveStreamsGuarded([$stream], $at, 0);
+            }
+            if (($capture['receipt_id'] ?? null) !== null) {
+                $this->playbackState->acknowledge($capture['source'], $capture['receipt_id'], $at);
+            }
+        };
+        $originalThemes = $this->themePlaybackExclusions;
+        $currentSource = $this->captureSourceKey ?? ThemePlaybackExclusions::serverKey((string) Config::get('JELLYFIN_URL', ''));
+        if ($capture['source'] !== $currentSource) {
+            $this->themePlaybackExclusions = new ThemePlaybackExclusions($this->database, $capture['source']);
+        }
+        try {
+            if ($this->platform->isSqlite()) {
+                $operation();
+            } else {
+                $this->db->transaction($operation);
+            }
+        } finally {
+            $this->themePlaybackExclusions = $originalThemes;
+        }
     }
 
     /** @param array<int, array<string, mixed>> $streams */
@@ -198,8 +318,14 @@ final class PlayHistoryRepository implements LibraryHistorySource
         $existing = $this->activePlaySelection(
             $sessionKey,
             $itemId,
-            'id, watched_sec, watch_duration_sec, is_finished, last_sample_epoch, last_sample_position_sec, last_sample_paused, last_sample_rate, updated_at_epoch',
+            'id, watched_sec, watch_duration_sec, runtime_sec, is_finished, last_sample_epoch, last_sample_position_sec, last_sample_paused, last_sample_rate, updated_at_epoch, artwork_observation, artwork_observed_at',
         )->fetch();
+
+        $previousObservation = $existing && is_string($existing['artwork_observation'] ?? null)
+            ? $existing['artwork_observation']
+            : null;
+        $artworkObservation = ArtworkObservation::encode($stream, $now, $previousObservation);
+        $artworkObservedAt = (int) $now->format('Uu');
 
         $position = max(0, (int) ($stream['watchedSec'] ?? 0));
         $runtimeSec = max(0, (int) ($stream['runtimeSec'] ?? 0));
@@ -213,10 +339,16 @@ final class PlayHistoryRepository implements LibraryHistorySource
                 ? null
                 : (int) $existing['last_sample_epoch'];
             if ($previousSampleEpoch !== null && $now->getTimestamp() <= $previousSampleEpoch) {
+                if ($artworkObservation !== null) {
+                    $this->persistArtworkObservation((int) $existing['id'], $artworkObservation, $artworkObservedAt);
+                }
                 return;
             }
             if ($previousSampleEpoch === null && $existing['updated_at_epoch'] !== null
                 && $now->getTimestamp() <= (int) $existing['updated_at_epoch']) {
+                if ($artworkObservation !== null) {
+                    $this->persistArtworkObservation((int) $existing['id'], $artworkObservation, $artworkObservedAt);
+                }
                 return;
             }
             // A finished row only becomes a new play when the position
@@ -224,8 +356,13 @@ final class PlayHistoryRepository implements LibraryHistorySource
             // restart). A finished item still playing out (credits) is a
             // continuation; treating it as new would reset the row and
             // re-fire its alert on every poll until the session ends.
+            $shortRestart = $runtimeSec > 0 && $runtimeSec <= 60 && $runtimeSec === (int) $existing['runtime_sec']
+                && $previousSampleEpoch !== null && !$paused && $existing['last_sample_paused'] !== null
+                && (int) $existing['last_sample_paused'] === 0
+                && (int) $existing['last_sample_position_sec'] >= intdiv($runtimeSec * 95 + 99, 100)
+                && $position <= min(5, intdiv($runtimeSec, 10));
             $restarted = (bool) $existing['is_finished']
-                && $position + 60 < (int) $existing['watched_sec'];
+                && ($position + 60 < (int) $existing['watched_sec'] || $shortRestart);
 
             $isNewPlay = $restarted;
         }
@@ -307,14 +444,18 @@ final class PlayHistoryRepository implements LibraryHistorySource
                 $update->where('last_sample_epoch = %i', $previousSampleEpoch);
             }
             $update->execute();
-            if ($this->db->getAffectedRows() === 0 && $casAttempt < 2) {
+            $progressRowsUpdated = $this->db->getAffectedRows();
+            if ($artworkObservation !== null) {
+                $this->persistArtworkObservation((int) $existing['id'], $artworkObservation, $artworkObservedAt);
+            }
+            if ($progressRowsUpdated === 0 && $casAttempt < 2) {
                 $this->logActiveStreamsGuarded([$stream], $now, $casAttempt + 1);
             }
             return;
         }
 
         $data['session_key'] = $isNewPlay
-            ? self::replayPrefix($sessionKey, $itemId) . $now->getTimestamp()
+            ? self::replayPrefix($sessionKey, $itemId) . $now->getTimestamp() . '-' . bin2hex(random_bytes(8))
             : $sessionKey;
         $data['item_id'] = $itemId;
         $data['started_at'] = $nowSql;
@@ -329,6 +470,8 @@ final class PlayHistoryRepository implements LibraryHistorySource
         $data['last_sample_position_sec'] = $position;
         $data['last_sample_paused'] = $paused ? 1 : 0;
         $data['last_sample_rate'] = $playbackRate;
+        $data['artwork_observation'] = $artworkObservation;
+        $data['artwork_observed_at'] = $artworkObservation === null ? null : $artworkObservedAt;
 
         try {
             $this->db->insert('play_history', $data)->execute();
@@ -344,6 +487,16 @@ final class PlayHistoryRepository implements LibraryHistorySource
                 $this->logActiveStreamsGuarded([$stream], $now, $casAttempt + 1);
             }
         }
+    }
+
+    private function persistArtworkObservation(int $id, string $observation, int $observedAt): void
+    {
+        $this->db->update('play_history', [
+            'artwork_observation' => $observation,
+            'artwork_observed_at' => $observedAt,
+        ])->where('id = %i', $id)
+            ->where('(artwork_observed_at IS NULL OR artwork_observed_at < %i)', $observedAt)
+            ->execute();
     }
 
     private static function replayPrefix(string $sessionKey, string $itemId): string
@@ -595,6 +748,16 @@ final class PlayHistoryRepository implements LibraryHistorySource
             $sessionKey = (string) ($stream['id'] ?? '');
             $itemId = (string) ($stream['itemId'] ?? '');
             if ($sessionKey === '' || $itemId === '' || ($stream['isLive'] ?? false) === true) {
+                continue;
+            }
+            $state = $this->playbackState->connection($this->captureSourceKey ?? ThemePlaybackExclusions::serverKey((string) Config::get('JELLYFIN_URL', '')), $sessionKey);
+            if ($state !== null) {
+                if ((int) $state['is_open'] !== 1 || $state['item_id'] !== $itemId || $state['owner_key'] !== ($stream['playbackOwner'] ?? null)
+                    || ($state['server_key'] !== hash('sha256', '') && ($stream['playbackServer'] ?? hash('sha256', '')) !== hash('sha256', '') && $state['server_key'] !== $stream['playbackServer'])) {
+                    continue;
+                }
+                $sessionKey = (string) $state['stream_key'];
+            } elseif ($this->captureSourceKey !== null) {
                 continue;
             }
 
@@ -1501,6 +1664,8 @@ final class PlayHistoryRepository implements LibraryHistorySource
                 `last_sample_position_sec` int DEFAULT NULL,
                 `last_sample_paused` tinyint(1) DEFAULT NULL,
                 `last_sample_rate` decimal(6,3) DEFAULT NULL,
+                `artwork_observation` text DEFAULT NULL,
+                `artwork_observed_at` bigint DEFAULT NULL,
                 `runtime_sec` int NOT NULL DEFAULT 0,
                 `started_at` datetime NOT NULL,
                 `updated_at` datetime NOT NULL,
@@ -1548,6 +1713,8 @@ final class PlayHistoryRepository implements LibraryHistorySource
                 `last_sample_position_sec` INTEGER DEFAULT NULL,
                 `last_sample_paused` INTEGER DEFAULT NULL,
                 `last_sample_rate` REAL DEFAULT NULL,
+                `artwork_observation` TEXT DEFAULT NULL,
+                `artwork_observed_at` INTEGER DEFAULT NULL,
                 `runtime_sec` INTEGER NOT NULL DEFAULT 0,
                 `started_at` TEXT NOT NULL,
                 `updated_at` TEXT NOT NULL,
@@ -1602,6 +1769,8 @@ final class PlayHistoryRepository implements LibraryHistorySource
         $this->ensureColumn('notification_claim_token', '`notification_claim_token` varchar(64) DEFAULT NULL AFTER `notification_attempts`', '`notification_claim_token` TEXT DEFAULT NULL');
         $this->ensureColumn('notification_claimed_at_epoch', '`notification_claimed_at_epoch` bigint DEFAULT NULL AFTER `notification_claim_token`', '`notification_claimed_at_epoch` INTEGER DEFAULT NULL');
         $this->ensureColumn('notification_next_attempt_at_epoch', '`notification_next_attempt_at_epoch` bigint DEFAULT NULL AFTER `notification_claimed_at_epoch`', '`notification_next_attempt_at_epoch` INTEGER DEFAULT NULL');
+        $this->ensureColumn('artwork_observation', '`artwork_observation` text DEFAULT NULL', '`artwork_observation` TEXT DEFAULT NULL');
+        $this->ensureColumn('artwork_observed_at', '`artwork_observed_at` bigint DEFAULT NULL', '`artwork_observed_at` INTEGER DEFAULT NULL');
 
         $this->ensureMetadataTextColumns();
         self::$schemaConnections[$this->db] = true;
