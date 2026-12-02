@@ -24,6 +24,7 @@ final class PlayHistoryRepository implements LibraryHistorySource
         'item_type',
         'item_name',
         'series_name',
+        'season_ep',
         'library',
         'library_resolved_at',
         'user_id',
@@ -849,6 +850,20 @@ final class PlayHistoryRepository implements LibraryHistorySource
     {
         return (int) $this->filteredSelection($filters, $now, 'COUNT(*)')
             ->fetchSingle();
+    }
+
+    /** @return array{plays: int, watch_sec: int} */
+    public function recapDayTotals(HistoryFilters $filters): array
+    {
+        // The monthly recap counts each play and clamps its duration at zero.
+        $seconds = 'COALESCE(watch_duration_sec, watched_sec)';
+        $row = $this->filteredSelection(
+            $filters,
+            null,
+            "COUNT(*) AS plays, SUM(CASE WHEN {$seconds} > 0 THEN {$seconds} ELSE 0 END) AS watch_sec",
+        )->fetch();
+
+        return ['plays' => (int) ($row['plays'] ?? 0), 'watch_sec' => (int) ($row['watch_sec'] ?? 0)];
     }
 
     /** @return array{plays: int, unique_users: int, watch_sec: int, estimated_plays: int, transcodes: int} */
